@@ -17,6 +17,7 @@
 // I2C Addresses
 #define ADS1X15_ADDR 0x48
 #define ICM20948_ADDR 0x69
+#define MAX30102_ADDR 0x57
 
 // SPI Pins
 #define ADXL375_SCK 13
@@ -99,10 +100,20 @@ BLEBas blebas;
 
 /// ADC Setup
 bool adc_init();
-float get_force();
+float get_force(uint8_t pin);
+float voltageToForce(float voltage);
 float get_temperature_C();
 float get_temperature_F();
 float voltageToTemperature(float voltage);
+
+/// Heart rate (MAX30102). A rising edge on the IR signal is one beat.
+void heart_init();
+void sample_heart(uint32_t now);
+bool heartReady = false;
+uint8_t latestBpm = 0;
+float hrBaseline = 0;
+bool hrAbove = false;
+uint32_t hrLastBeatMs = 0;
 
 // Thermistor Constants
 const float BETA = 3969;                /* beta coefficient from datasheet */
@@ -203,24 +214,15 @@ void setup() {
   setup_IMU();
   setup_FSR();
 
-  // Send Initial Data Packet
-  memset(&heart_data, 0, sizeof(heart_data));
-  hrmc.write((uint8_t *)&heart_data, sizeof(heart_data));
-
-  memset(&temperature_data, 0, sizeof(temperature_data));
-  hrmc.write((uint8_t *)&temperature_data, sizeof(temperature_data));
-
-  memset(&motion_data, 0, sizeof(motion_data));
-  motionc.write((uint8_t *)&motion_data, sizeof(motion_data));
-
-  memset(&biteforce_data, 0, sizeof(biteforce_data));
-  bite_forcec.write((uint8_t *)&biteforce_data, sizeof(biteforce_data));
-
   start_adv();
 
-  // Missing sensors must not freeze the board. Heart notifications still go out.
+  // Missing sensors must not freeze the board.
   adsReady = adc_init();
+  if (!adsReady) {
+    Wire.begin();
+  }
   imu_init();
+  heart_init();
 
   // Save Start Time
   boot_time = millis();
@@ -230,45 +232,65 @@ void setup() {
 
 
 void loop() {
+  static uint32_t lastSendMs = 0;
+  static uint32_t lastBlinkMs = 0;
+  uint32_t now = millis();
 
-  digitalWrite(PIN_LED2, LOW);
-  delay(500);
+  // Heart-rate samples need to be faster than the one-second packets.
+  sample_heart(now);
 
-  if (Bluefruit.connected()) {
-    // Battery Life
-    blebas.write(100);
-
-    heart_data.heart_rate = 70;  // stand-in until a heart sensor is attached
-    heart_data.timestamp = millis();
-    hrmc.notify((uint8_t *)&heart_data, sizeof(heart_data));
-
-    if (adsReady) {
-      temperature_data.temperature = (int16_t)(get_temperature_C() * 100);
-      temperature_data.timestamp = millis();
-      Serial.print("Temperature: ");
-      Serial.print(temperature_data.temperature);
-      Serial.print("\t\t Time: ");
-      Serial.println(temperature_data.timestamp);
-      htmc.indicate((uint8_t *)&temperature_data, sizeof(temperature_data));
-
-      biteforce_data.left_bite = (int16_t)(get_force() * 100);
-      biteforce_data.timestamp = millis();
-      Serial.print("Force: ");
-      Serial.print(biteforce_data.left_bite);
-      Serial.print("\t\t Time: ");
-      Serial.println(biteforce_data.timestamp);
-      bite_forcec.notify((uint8_t *)&biteforce_data, sizeof(biteforce_data));
-    }
-
-    if (icmReady || adxlReady) {
-      update_motion_data();
-      motion_data.timestamp = millis();
-      motionc.notify((uint8_t *)&motion_data, sizeof(motion_data));
-    }
+  if ((uint32_t)(now - lastBlinkMs) >= 1000) {
+    lastBlinkMs = now;
+    digitalWrite(PIN_LED2, !digitalRead(PIN_LED2));
   }
 
-  digitalWrite(PIN_LED2, HIGH);
-  delay(500);
+  if ((uint32_t)(now - lastSendMs) < 1000) {
+    delay(20);
+    return;
+  }
+  lastSendMs = now;
+
+  if (!Bluefruit.connected()) {
+    delay(20);
+    return;
+  }
+
+  uint16_t conn = Bluefruit.connHandle();
+
+  if (heartReady && latestBpm != 0 && hrmc.notifyEnabled(conn)) {
+    heart_data.heart_rate = latestBpm;
+    heart_data.timestamp = now;
+    hrmc.notify((uint8_t *)&heart_data, sizeof(heart_data));
+  }
+
+  if (adsReady && htmc.indicateEnabled(conn)) {
+    temperature_data.temperature = (int16_t)(get_temperature_C() * 100);
+    temperature_data.timestamp = now;
+    Serial.print("Temperature: ");
+    Serial.print(temperature_data.temperature);
+    Serial.print("\t\t Time: ");
+    Serial.println(temperature_data.timestamp);
+    htmc.indicate((uint8_t *)&temperature_data, sizeof(temperature_data));
+  }
+
+  if (adsReady && bite_forcec.notifyEnabled(conn)) {
+    biteforce_data.left_bite = (int16_t)(get_force(FSR_L_PIN) * 100);
+    biteforce_data.right_bite = (int16_t)(get_force(FSR_R_PIN) * 100);
+    biteforce_data.timestamp = now;
+    Serial.print("Force L/R: ");
+    Serial.print(biteforce_data.left_bite);
+    Serial.print(" / ");
+    Serial.println(biteforce_data.right_bite);
+    bite_forcec.notify((uint8_t *)&biteforce_data, sizeof(biteforce_data));
+  }
+
+  if ((icmReady || adxlReady) && motionc.notifyEnabled(conn)) {
+    update_motion_data();
+    motion_data.timestamp = now;
+    motionc.notify((uint8_t *)&motion_data, sizeof(motion_data));
+  }
+
+  delay(20);
 }
 
 // Service Setup Functions
@@ -337,8 +359,10 @@ void connect_callback(uint16_t conn_handle) {
 }
 
 void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
+  (void)conn_handle;
   Serial.print("Disconnected, reason = 0x");
   Serial.println(reason, HEX);
+  // restartOnDisconnect is set, so the phone can connect again without a reset.
   Serial.println("Advertising!");
 }
 
@@ -375,8 +399,10 @@ float get_temperature_F() {
 }
 
 float voltageToTemperature(float voltage) {
+  if (voltage < 0.05f || voltage >= VREF) return 0.0f;
+
   /* calculate the thermistor resistance */
-  float resistance = SERIES_RESISTOR * (3.3 / voltage - 1);
+  float resistance = SERIES_RESISTOR * (VREF / voltage - 1);
 
   /* steinhart-Hart equation to convert resistance to temperature */
   float steinhart;
@@ -390,18 +416,75 @@ float voltageToTemperature(float voltage) {
   return steinhart;
 }
 
-float get_force() {
-  int16_t adc_raw = ads.readADC_SingleEnded(FSR_L_PIN);
-  float volts2 = ads.computeVolts(adc_raw);
+float voltageToForce(float voltage) {
+  if (voltage <= 0.01f) return 0.0f;
+  float rs = (RF * VREF) / voltage;
+  if (rs >= 1000000.0f) return 0.0f;
+  return 111000.0f / rs;
+}
 
-  if (volts2 <= 0.01) return 0.0;
-  float rs = (RF * VREF) / volts2;
-  float force = 0.0;
-  if (rs < 1000000) {
-    force = 111000.0 / rs;  // reverse-proportional approximation
+float get_force(uint8_t pin) {
+  int16_t adc_raw = ads.readADC_SingleEnded(pin);
+  return voltageToForce(ads.computeVolts(adc_raw));
+}
+
+static bool i2cWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+static bool i2cReadRegs(uint8_t addr, uint8_t reg, uint8_t *buf, size_t len) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(addr, (uint8_t)len) != len) return false;
+  for (size_t i = 0; i < len; i++) buf[i] = Wire.read();
+  return true;
+}
+
+void heart_init() {
+  uint8_t id = 0;
+  if (!i2cReadRegs(MAX30102_ADDR, 0xFF, &id, 1) || id != 0x15) {
+    Serial.println("MAX30102 not found");
+    return;
   }
+  i2cWriteReg(MAX30102_ADDR, 0x09, 0x40);
+  delay(10);
+  i2cWriteReg(MAX30102_ADDR, 0x08, 0x4F);
+  i2cWriteReg(MAX30102_ADDR, 0x0A, 0x27);
+  i2cWriteReg(MAX30102_ADDR, 0x0C, 0x24);
+  i2cWriteReg(MAX30102_ADDR, 0x0D, 0x24);
+  i2cWriteReg(MAX30102_ADDR, 0x09, 0x03);
+  heartReady = true;
+  Serial.println("MAX30102 found");
+}
 
-  return force;
+void sample_heart(uint32_t now) {
+  uint8_t raw[6];
+  if (!heartReady || !i2cReadRegs(MAX30102_ADDR, 0x07, raw, sizeof(raw))) return;
+
+  uint32_t ir = ((uint32_t)raw[0] << 16) | ((uint32_t)raw[1] << 8) | raw[2];
+  ir &= 0x3FFFF;
+  if (ir < 10000) {
+    latestBpm = 0;
+    hrAbove = false;
+    return;
+  }
+  if (hrBaseline == 0.0f) hrBaseline = (float)ir;
+  hrBaseline += ((float)ir - hrBaseline) * 0.05f;
+  float ac = (float)ir - hrBaseline;
+  if (!hrAbove && ac > 400.0f) {
+    hrAbove = true;
+    uint32_t gap = now - hrLastBeatMs;
+    if (hrLastBeatMs != 0 && gap > 300 && gap < 2000) {
+      latestBpm = (uint8_t)(60000U / gap);
+    }
+    hrLastBeatMs = now;
+  } else if (hrAbove && ac < 0.0f) {
+    hrAbove = false;
+  }
 }
 
 void imu_init() {
@@ -505,6 +588,10 @@ void imu_init() {
 void update_motion_data() {
   sensors_event_t accel16, gyro, mag, temp, accel200;
 
+  motion_data.mag[0] = 0;
+  motion_data.mag[1] = 0;
+  motion_data.mag[2] = 0;
+
   if (icmReady) {
     icm.getEvent(&accel16, &gyro, &temp, &mag);
 
@@ -518,10 +605,7 @@ void update_motion_data() {
     motion_data.accel16[1] = (int16_t)(accel16.acceleration.y * 100);
     motion_data.accel16[2] = (int16_t)(accel16.acceleration.z * 100);
 
-    // Magnetometer (µT → scaled)
-    motion_data.mag[0] = (int16_t)(mag.magnetic.x * 10);  // e.g., 1 µT = 10 units
-    motion_data.mag[1] = (int16_t)(mag.magnetic.y * 10);
-    motion_data.mag[2] = (int16_t)(mag.magnetic.z * 10);
+    (void)mag;
   }
 
   if (adxlReady) {
