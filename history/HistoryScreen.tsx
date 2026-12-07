@@ -18,7 +18,9 @@ import { HistoryBarChart } from '../components/HistoryBarChart';
 import { HistoryChartCard } from '../components/HistoryChartCard';
 import { HistoryActivityStrip } from '../components/HistoryActivityStrip';
 import { HistoryModePrompt } from '../components/HistoryModePrompt';
+import { USAGE_MODE_LABELS } from '../modes/storage';
 import { theme } from '../theme';
+import { clockLabel } from './chartTransforms';
 import { useHistoryData } from './useHistoryData';
 
 const TEMP_ORANGE = '#F4A261';
@@ -26,11 +28,13 @@ const HEAD_ORANGE = '#FFA726';
 
 export default function HistoryScreen() {
   const {
-    TIME_RANGES,
-    selectedRange,
-    setSelectedRange,
     loading,
+    refreshing,
     syncedCount,
+    sessions,
+    selectedSessionId,
+    setSelectedSessionId,
+    timelineStart,
     sampleCount,
     loadError,
     modeCounts,
@@ -43,10 +47,8 @@ export default function HistoryScreen() {
     biteForceData,
     modeSuggestion,
     confirmingMode,
-    loadHistory,
     handleConfirmModeSwitch,
     handleDismissModePrompt,
-    setModePromptDismissed,
     hrStats,
     spO2Stats,
     maxHeadAccel,
@@ -68,7 +70,7 @@ export default function HistoryScreen() {
             </Pressable>
             <View style={styles.headerText}>
               <Text style={styles.title}>Performance History</Text>
-              <Text style={styles.subtitle}>Metrics below share one timeline</Text>
+              <Text style={styles.subtitle}>One finished session at a time</Text>
             </View>
             {criticalCount > 0 && (
               <View style={styles.alertBadge}>
@@ -80,35 +82,44 @@ export default function HistoryScreen() {
             )}
           </View>
 
-          <View style={styles.rangeRow}>
-            {TIME_RANGES.map((range) => {
-              const active = selectedRange === range.value;
-              return (
-                <Pressable
-                  key={range.value}
-                  style={[styles.rangeBtn, active && styles.rangeBtnActive]}
-                  onPress={() => {
-                    setModePromptDismissed(false);
-                    setSelectedRange(range.value);
-                    void loadHistory(range.value);
-                  }}
-                >
-                  <Text style={[styles.rangeText, active && styles.rangeTextActive]}>{range.label}</Text>
-                </Pressable>
-              );
-            })}
-          </View>
+          {sessions.length > 0 ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.sessionRow}
+            >
+              {sessions.map((session) => {
+                const active = session.id === selectedSessionId;
+                return (
+                  <Pressable
+                    key={session.id}
+                    style={[styles.rangeBtn, active && styles.rangeBtnActive]}
+                    onPress={() => setSelectedSessionId(session.id)}
+                  >
+                    <Text style={[styles.rangeText, active && styles.rangeTextActive]}>
+                      {USAGE_MODE_LABELS[session.usageMode]}
+                    </Text>
+                    <Text style={[styles.sessionTime, active && styles.rangeTextActive]}>
+                      {clockLabel(session.startMs)}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          ) : null}
 
-          {loading ? (
+          {loading && empty ? (
             <View style={styles.loadingBox}>
               <ActivityIndicator color={theme.primary} />
-              <Text style={styles.loadingText}>Loading telemetry…</Text>
+              <Text style={styles.loadingText}>Loading sessions…</Text>
             </View>
           ) : null}
 
+          {refreshing && !empty ? <Text style={styles.metaText}>Updating sessions…</Text> : null}
+
           {loadError ? <Text style={styles.warnText}>{loadError}</Text> : null}
 
-          {!loading && modeSuggestion ? (
+          {modeSuggestion ? (
             <HistoryModePrompt
               suggestion={modeSuggestion}
               confirming={confirmingMode}
@@ -125,19 +136,17 @@ export default function HistoryScreen() {
             <View style={styles.emptyBox}>
               <Text style={styles.emptyTitle}>No samples yet</Text>
               <Text style={styles.emptyBody}>
-                1. Sign in{'\n'}
-                2. Keep the mouthguard connected on Dashboard (Status: Live){'\n'}
-                3. Wait 30–60 seconds, then open History{'\n\n'}
-                Activity is shown in the strip above the charts. Bar colors stay green (normal) or red (critical).
+                Open the dashboard, stay connected long enough for a few readings, then leave that screen. History lists that visit here.
               </Text>
             </View>
           ) : null}
 
-          {!empty && !loading ? (
+          {!empty ? (
             <>
               <HistoryActivityStrip
                 segments={activitySegments}
                 counts={modeCounts}
+                startTimeLabel={timelineStart}
                 endTimeLabel={timelineEnd}
               />
 
@@ -215,8 +224,7 @@ export default function HistoryScreen() {
               </HistoryChartCard>
 
               <Text style={styles.metaText}>
-                {sampleCount} sample(s) on one timeline from 0s
-                {sampleCount < 3 ? ' — collect more on Dashboard for fuller charts' : ''}
+                {sampleCount} sample(s) from {timelineStart} to {timelineEnd}
               </Text>
             </>
           ) : null}
@@ -277,13 +285,13 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: theme.danger,
   },
-  rangeRow: {
-    flexDirection: 'row',
+  sessionRow: {
     gap: 8,
     marginBottom: 16,
+    paddingRight: 8,
   },
   rangeBtn: {
-    flex: 1,
+    paddingHorizontal: 14,
     paddingVertical: 10,
     borderRadius: 14,
     backgroundColor: theme.surface,
@@ -302,6 +310,11 @@ const styles = StyleSheet.create({
   },
   rangeTextActive: {
     color: '#fff',
+  },
+  sessionTime: {
+    fontSize: 11,
+    color: theme.muted,
+    marginTop: 2,
   },
   loadingBox: {
     alignItems: 'center',

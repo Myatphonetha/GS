@@ -10,18 +10,19 @@ import { theme } from '../theme';
 type Props = {
   segments: ActivitySegment[];
   counts: Partial<Record<UsageMode, number>>;
+  startTimeLabel: string;
   endTimeLabel: string;
 };
 
 /** Thin activity rail — modes separate from measurement bar colors. */
-export function HistoryActivityStrip({ segments, counts, endTimeLabel }: Props) {
+export function HistoryActivityStrip({ segments, counts, startTimeLabel, endTimeLabel }: Props) {
   if (segments.length === 0) return null;
 
   return (
     <View style={styles.wrap}>
       <Text style={styles.title}>Activity</Text>
       <View style={styles.stripRow}>
-        <Text style={styles.timeEdge}>0s</Text>
+        <Text style={styles.timeEdge}>{startTimeLabel}</Text>
         <View style={styles.strip}>
           {segments.map((seg, i) => (
             <View
@@ -70,7 +71,7 @@ const styles = StyleSheet.create({
   timeEdge: {
     fontSize: 10,
     color: theme.muted,
-    width: 28,
+    minWidth: 58,
     textAlign: 'center',
   },
   strip: {

@@ -17,6 +17,7 @@ import { toBackendPayload } from '../telemetry/types';
 import { postArgonTelemetry } from '../telemetry/upload';
 import { bleManager } from './bleManager';
 import { ensureBlePermissions } from './blePermissions';
+import { beginLiveSession, endLiveSession } from '../modes/storage';
 import { loadPairedDevice } from './deviceStorage';
 import type { MouthguardReading } from './protocol';
 import type { MouthguardLink } from './stream';
@@ -81,6 +82,11 @@ export function useLiveTelemetry(): LiveTelemetryState {
 
         const paired = await loadPairedDevice();
         if (stopped) return;
+        await beginLiveSession();
+        if (stopped) {
+          await endLiveSession();
+          return;
+        }
         setConnected(paired.connected);
         setDeviceName(paired.deviceName);
         if (paired.deviceId) deviceMeta.current.deviceId = paired.deviceId;
@@ -198,8 +204,15 @@ export function useLiveTelemetry(): LiveTelemetryState {
       return () => {
         stopped = true;
         setStreamLive(false);
+        setActiveMinutes(0);
+        setHeadAccel(null);
+        setHeartRate(null);
+        setSpO2(null);
+        setBodyTemp(null);
+        setBiteForce(null);
         dropSub?.remove();
         void link?.stop();
+        void endLiveSession();
       };
     }, [applyReading]),
   );

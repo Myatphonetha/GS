@@ -79,6 +79,18 @@ export async function getOrCreateSessionId(): Promise<string> {
   return sessionId;
 }
 
+/** A live visit gets its own id. The next connect must not append to this one. */
+export async function beginLiveSession(): Promise<string> {
+  const sessionId = newSessionId();
+  await AsyncStorage.setItem(STORAGE_KEY_SESSION_ID, sessionId);
+  return sessionId;
+}
+
+/** Drop the id when the phone hangs up so the next athlete starts clean. */
+export async function endLiveSession(): Promise<void> {
+  await AsyncStorage.removeItem(STORAGE_KEY_SESSION_ID);
+}
+
 export async function getUsageModeContext(): Promise<{
   usageMode: UsageMode;
   sessionId: string;

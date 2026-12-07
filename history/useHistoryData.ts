@@ -2,76 +2,61 @@
  * Loads History charts: fetch local + cloud samples, map them to bars,
  * and optionally show a "switch mode?" prompt.
  */
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useFocusEffect } from 'expo-router';
 import { confirmModeChange } from '../modes/confirmChange';
-import { getUsageMode, type UsageMode } from '../modes/storage';
+import { getUsageMode } from '../modes/storage';
 import {
   analyzeHistoryForModeSuggestion,
   type HistoryModeSuggestion,
 } from '../modes/suggestChange';
-import { fetchTelemetryHistory, syncLocalOutboxToSupabase } from '../telemetry/historyRepository';
-import { TIME_RANGES, chartStats, countCritical } from './chartConfig';
+import { fetchRecentAccountTelemetry, syncLocalOutboxToSupabase } from '../telemetry/historyRepository';
+import { chartStats, countCritical } from './chartConfig';
 import {
+  chartsForRecords,
+  clockLabel,
   countByUsageMode,
+  groupIntoSessions,
   recordsToActivitySegments,
-  recordsToBiteForceChart,
-  recordsToHeadAccelerationChart,
-  recordsToHeartRateChart,
-  recordsToSpO2Chart,
-  recordsToTemperatureChart,
+  type HistorySession,
 } from './chartTransforms';
 
 export function useHistoryData() {
-  const [selectedRange, setSelectedRange] = useState(5);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [syncedCount, setSyncedCount] = useState(0);
-  const [sampleCount, setSampleCount] = useState(0);
+  const [sessions, setSessions] = useState<HistorySession[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const selectedSessionIdRef = useRef<string | null>(null);
+  selectedSessionIdRef.current = selectedSessionId;
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [modeCounts, setModeCounts] = useState<Partial<Record<UsageMode, number>>>({});
-  const [activitySegments, setActivitySegments] = useState<
-    ReturnType<typeof recordsToActivitySegments>
-  >([]);
-  const [timelineEnd, setTimelineEnd] = useState('0s');
-
-  const [heartRateData, setHeartRateData] = useState<ReturnType<typeof recordsToHeartRateChart>>([]);
-  const [spO2Data, setSpO2Data] = useState<ReturnType<typeof recordsToSpO2Chart>>([]);
-  const [temperatureData, setTemperatureData] = useState<ReturnType<typeof recordsToTemperatureChart>>(
-    [],
-  );
-  const [headAccelData, setHeadAccelData] = useState<ReturnType<typeof recordsToHeadAccelerationChart>>(
-    [],
-  );
-  const [biteForceData, setBiteForceData] = useState<ReturnType<typeof recordsToBiteForceChart>>([]);
 
   const [modeSuggestion, setModeSuggestion] = useState<HistoryModeSuggestion | null>(null);
   const [modePromptDismissed, setModePromptDismissed] = useState(false);
   const [confirmingMode, setConfirmingMode] = useState(false);
 
-  const loadHistory = useCallback(async (minutes: number, skipModePrompt = false) => {
-    setLoading(true);
+  const loadHistory = useCallback(async (skipModePrompt = false) => {
+    setRefreshing(true);
     setLoadError(null);
     try {
-      const { records, fromSupabase, error } = await fetchTelemetryHistory(minutes, 'all');
-      setSampleCount(records.length);
-      setModeCounts(countByUsageMode(records));
-      setActivitySegments(recordsToActivitySegments(records));
-      const lastChart = recordsToHeartRateChart(records);
-      setTimelineEnd(lastChart.length > 0 ? lastChart[lastChart.length - 1].time : '0s');
+      const { records, error } = await fetchRecentAccountTelemetry();
+      const nextSessions = groupIntoSessions(records);
+      setSessions(nextSessions);
+      setSelectedSessionId((current) => {
+        if (current && nextSessions.some((session) => session.id === current)) return current;
+        return nextSessions[0]?.id ?? null;
+      });
 
       if (error) {
         setLoadError(error);
       }
 
-      setHeartRateData(recordsToHeartRateChart(records));
-      setSpO2Data(recordsToSpO2Chart(records));
-      setTemperatureData(recordsToTemperatureChart(records));
-      setHeadAccelData(recordsToHeadAccelerationChart(records));
-      setBiteForceData(recordsToBiteForceChart(records));
-
-      if (!skipModePrompt && !modePromptDismissed && records.length > 0) {
+      const keptId = selectedSessionIdRef.current;
+      const selected =
+        nextSessions.find((session) => session.id === keptId) ?? nextSessions[0];
+      if (!skipModePrompt && !modePromptDismissed && selected && selected.records.length > 0) {
         const currentMode = await getUsageMode();
-        setModeSuggestion(analyzeHistoryForModeSuggestion(records, currentMode));
+        setModeSuggestion(analyzeHistoryForModeSuggestion(selected.records, currentMode));
       } else if (skipModePrompt) {
         setModeSuggestion(null);
       }
@@ -81,22 +66,14 @@ export function useHistoryData() {
         .catch(() => {});
 
       if (__DEV__ && records.length > 0) {
-        console.log(`[history] ${records.length} samples (${fromSupabase} from Supabase)`);
+        console.log(`[history] ${records.length} samples in ${nextSessions.length} sessions`);
       }
     } catch (e) {
       setLoadError(e instanceof Error ? e.message : String(e));
-      setSampleCount(0);
-      setModeCounts({});
-      setActivitySegments([]);
-      setTimelineEnd('0s');
-      setHeartRateData([]);
-      setSpO2Data([]);
-      setTemperatureData([]);
-      setHeadAccelData([]);
-      setBiteForceData([]);
       setModeSuggestion(null);
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [modePromptDismissed]);
 
@@ -106,11 +83,11 @@ export function useHistoryData() {
     try {
       await confirmModeChange(modeSuggestion);
       setModeSuggestion(null);
-      await loadHistory(selectedRange, true);
+      await loadHistory(true);
     } finally {
       setConfirmingMode(false);
     }
-  }, [loadHistory, modeSuggestion, selectedRange]);
+  }, [loadHistory, modeSuggestion]);
 
   const handleDismissModePrompt = useCallback(() => {
     setModePromptDismissed(true);
@@ -120,9 +97,19 @@ export function useHistoryData() {
   useFocusEffect(
     useCallback(() => {
       setModePromptDismissed(false);
-      void loadHistory(selectedRange);
-    }, [loadHistory, selectedRange]),
+      void loadHistory();
+    }, [loadHistory]),
   );
+
+  const selected = sessions.find((session) => session.id === selectedSessionId) ?? null;
+  const charts = chartsForRecords(selected?.records ?? []);
+  const modeCounts = countByUsageMode(selected?.records ?? []);
+  const activitySegments = recordsToActivitySegments(selected?.records ?? []);
+  const heartRateData = charts.heartRate;
+  const spO2Data = charts.spO2;
+  const temperatureData = charts.temperature;
+  const headAccelData = charts.headAccel;
+  const biteForceData = charts.biteForce;
 
   const hrStats = chartStats(heartRateData);
   const spO2Stats = chartStats(spO2Data);
@@ -139,19 +126,22 @@ export function useHistoryData() {
     biteForceData,
   );
 
-  const empty = !loading && sampleCount === 0;
+  const empty = !loading && sessions.length === 0;
 
   return {
-    TIME_RANGES,
-    selectedRange,
-    setSelectedRange,
     loading,
+    refreshing,
     syncedCount,
-    sampleCount,
+    sessions,
+    selectedSessionId,
+    setSelectedSessionId,
+    selected,
+    sampleCount: selected?.records.length ?? 0,
     loadError,
     modeCounts,
     activitySegments,
-    timelineEnd,
+    timelineStart: selected ? clockLabel(selected.startMs) : '',
+    timelineEnd: selected ? clockLabel(selected.endMs) : '',
     heartRateData,
     spO2Data,
     temperatureData,

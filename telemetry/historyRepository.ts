@@ -164,6 +164,7 @@ async function fetchSupabaseRows(
   since: number,
   limit: number,
   mode: HistoryModeFilter,
+  recentOnly = false,
 ): Promise<{
   rows: TelemetryRow[];
   error: string | null;
@@ -180,24 +181,28 @@ async function fetchSupabaseRows(
   const selectCols =
     'id, device_id, device_name, device_uptime_ms, metric_v1, metric_v2, csv_raw, received_at_ms, usage_mode, session_id, detected_mode, mode_source';
 
-  let rangeQuery = supabase
-    .from('argon_telemetry_samples')
-    .select(selectCols)
-    .gte('received_at_ms', since)
-    .order('received_at_ms', { ascending: true });
+  let rangeError: { message: string } | null = null;
+  if (!recentOnly) {
+    let rangeQuery = supabase
+      .from('argon_telemetry_samples')
+      .select(selectCols)
+      .gte('received_at_ms', since)
+      .order('received_at_ms', { ascending: true });
 
-  if (mode !== 'all') {
-    rangeQuery = rangeQuery.eq('usage_mode', mode);
-  }
+    if (mode !== 'all') {
+      rangeQuery = rangeQuery.eq('usage_mode', mode);
+    }
 
-  const { data: inRange, error: rangeError } = await withTimeout(
-    rangeQuery as PromiseLike<{ data: TelemetryRow[] | null; error: { message: string } | null }>,
-    CLOUD_FETCH_TIMEOUT_MS,
-    { data: null, error: { message: 'Cloud history timed out.' } },
-  );
+    const ranged = await withTimeout(
+      rangeQuery as PromiseLike<{ data: TelemetryRow[] | null; error: { message: string } | null }>,
+      CLOUD_FETCH_TIMEOUT_MS,
+      { data: null, error: { message: 'Cloud history timed out.' } },
+    );
+    rangeError = ranged.error;
 
-  if (!rangeError && inRange && inRange.length >= 2) {
-    return { rows: inRange as TelemetryRow[], error: null };
+    if (!rangeError && ranged.data && ranged.data.length >= 2) {
+      return { rows: ranged.data as TelemetryRow[], error: null };
+    }
   }
 
   let recentQuery = supabase
@@ -222,6 +227,33 @@ async function fetchSupabaseRows(
 
   const rows = ((recent ?? []) as TelemetryRow[]).sort((a, b) => a.received_at_ms - b.received_at_ms);
   return { rows, error: rangeError?.message ?? null };
+}
+
+const RECENT_SAMPLE_LIMIT = 400;
+
+/** Account samples for History. Sessions are split later; the device id is only a label. */
+export async function fetchRecentAccountTelemetry(): Promise<{
+  records: ArgonTelemetryRecord[];
+  error: string | null;
+}> {
+  const merged: ArgonTelemetryRecord[] = [];
+  const outboxAll = await loadOutboxForSync();
+  merged.push(...outboxAll);
+
+  const latest = await loadLatestArgonTelemetry();
+  if (latest) merged.push(latest);
+
+  const { rows, error } = await fetchSupabaseRows(0, RECENT_SAMPLE_LIMIT, 'all', true);
+  for (const row of rows) {
+    const record = rowToRecord(row);
+    if (record) merged.push(record);
+  }
+
+  const records = dedupeRecords(merged).slice(-RECENT_SAMPLE_LIMIT);
+  return {
+    records,
+    error: records.length === 0 ? error : null,
+  };
 }
 
 export async function fetchTelemetryHistory(

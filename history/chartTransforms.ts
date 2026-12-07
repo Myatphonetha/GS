@@ -1,6 +1,6 @@
 /**
  * Turns saved mouthguard samples into bar-chart series and the activity strip.
- * Time labels are relative to the first sample in the loaded window (0s, 12s, …).
+ * Time labels are clock times. Charts for one session share one downsampled set of samples.
  */
 import type { UsageMode } from '../modes/storage';
 import type { ArgonTelemetryRecord } from '../telemetry/types';
@@ -14,63 +14,100 @@ function downsample(records: ArgonTelemetryRecord[]): ArgonTelemetryRecord[] {
   return records.filter((_, i) => i % step === 0 || i === records.length - 1);
 }
 
-function relativeTimeLabel(receivedAtMs: number, startMs: number): string {
-  const diffSec = Math.max(0, Math.round((receivedAtMs - startMs) / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  const diffMin = Math.floor(diffSec / 60);
-  const sec = diffSec % 60;
-  if (sec === 0) return `${diffMin}m`;
-  return `${diffMin}m${sec}s`;
-}
-
-function sessionStartMs(records: ArgonTelemetryRecord[]): number {
-  if (records.length === 0) return Date.now();
-  return records[0].receivedAtMs;
+export function clockLabel(receivedAtMs: number): string {
+  const d = new Date(receivedAtMs);
+  let hours = d.getHours();
+  const minutes = d.getMinutes().toString().padStart(2, '0');
+  const suffix = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12;
+  if (hours === 0) hours = 12;
+  return `${hours}:${minutes} ${suffix}`;
 }
 
 function toSeries(
   records: ArgonTelemetryRecord[],
-  startMs: number,
   valueFn: (r: ArgonTelemetryRecord) => number,
   criticalFn: (value: number) => boolean,
 ): ChartPoint[] {
-  if (records.length === 0) return [];
-  const sampled = downsample(records);
-  return sampled.map((r) => {
+  return records.map((r) => {
     const value = valueFn(r);
     return {
-      time: relativeTimeLabel(r.receivedAtMs, startMs),
+      time: clockLabel(r.receivedAtMs),
       value,
       critical: criticalFn(value),
     };
   });
 }
 
-export function recordsToHeartRateChart(records: ArgonTelemetryRecord[]): ChartPoint[] {
-  const startMs = sessionStartMs(records);
-  return toSeries(records, startMs, (r) => r.heartRate, (v) => v > 180 || v < 50);
+export type SessionCharts = {
+  sampled: ArgonTelemetryRecord[];
+  heartRate: ChartPoint[];
+  spO2: ChartPoint[];
+  temperature: ChartPoint[];
+  headAccel: ChartPoint[];
+  biteForce: ChartPoint[];
+};
+
+/** One downsample shared by every chart so the time axis stays aligned. */
+export function chartsForRecords(records: ArgonTelemetryRecord[]): SessionCharts {
+  const sampled = downsample(records);
+  const withSpo2 = sampled.filter((r) => r.spO2 > 0);
+  return {
+    sampled,
+    heartRate: toSeries(sampled, (r) => r.heartRate, (v) => v > 180 || v < 50),
+    spO2: toSeries(withSpo2, (r) => r.spO2, (v) => v < 92),
+    temperature: toSeries(sampled, (r) => r.bodyTempF, (v) => v > 100.4),
+    headAccel: toSeries(sampled, (r) => r.headAcceleration, (v) => v > 80),
+    biteForce: toSeries(sampled, (r) => r.biteForce, (v) => (v >= 10 ? v > 220 : v > 1)),
+  };
 }
 
-export function recordsToSpO2Chart(records: ArgonTelemetryRecord[]): ChartPoint[] {
-  // 0 means this mouthguard firmware did not send SpO2.
-  const withSensor = records.filter((r) => r.spO2 > 0);
-  const startMs = sessionStartMs(withSensor);
-  return toSeries(withSensor, startMs, (r) => r.spO2, (v) => v < 92);
-}
+export type HistorySession = {
+  id: string;
+  usageMode: UsageMode;
+  startMs: number;
+  endMs: number;
+  records: ArgonTelemetryRecord[];
+};
 
-export function recordsToTemperatureChart(records: ArgonTelemetryRecord[]): ChartPoint[] {
-  const startMs = sessionStartMs(records);
-  return toSeries(records, startMs, (r) => r.bodyTempF, (v) => v > 100.4);
-}
+const SESSION_GAP_MS = 3 * 60 * 1000;
 
-export function recordsToHeadAccelerationChart(records: ArgonTelemetryRecord[]): ChartPoint[] {
-  const startMs = sessionStartMs(records);
-  return toSeries(records, startMs, (r) => r.headAcceleration, (v) => v > 80);
-}
+/** Samples stay inside the session that recorded them. A later connect is a new row. */
+export function groupIntoSessions(records: ArgonTelemetryRecord[]): HistorySession[] {
+  const sorted = [...records].sort((a, b) => a.receivedAtMs - b.receivedAtMs);
+  const buckets = new Map<string, ArgonTelemetryRecord[]>();
+  let looseKey = '';
+  let looseEnd = 0;
 
-export function recordsToBiteForceChart(records: ArgonTelemetryRecord[]): ChartPoint[] {
-  const startMs = sessionStartMs(records);
-  return toSeries(records, startMs, (r) => r.biteForce, (v) => (v >= 10 ? v > 220 : v > 1));
+  for (const record of sorted) {
+    const id = record.sessionId.trim();
+    if (id) {
+      const list = buckets.get(id) ?? [];
+      list.push(record);
+      buckets.set(id, list);
+      continue;
+    }
+    if (!looseKey || record.receivedAtMs - looseEnd > SESSION_GAP_MS) {
+      looseKey = `open_${record.receivedAtMs}`;
+    }
+    looseEnd = record.receivedAtMs;
+    const list = buckets.get(looseKey) ?? [];
+    list.push(record);
+    buckets.set(looseKey, list);
+  }
+
+  return [...buckets.entries()]
+    .map(([id, list]) => {
+      const ordered = [...list].sort((a, b) => a.receivedAtMs - b.receivedAtMs);
+      return {
+        id,
+        usageMode: ordered[ordered.length - 1].usageMode ?? 'training',
+        startMs: ordered[0].receivedAtMs,
+        endMs: ordered[ordered.length - 1].receivedAtMs,
+        records: ordered,
+      };
+    })
+    .sort((a, b) => b.startMs - a.startMs);
 }
 
 export function countByUsageMode(records: ArgonTelemetryRecord[]): Record<string, number> {
