@@ -20,8 +20,7 @@ import { ensureBlePermissions } from './blePermissions';
 import { beginLiveSession, endLiveSession } from '../modes/storage';
 import { loadPairedDevice } from './deviceStorage';
 import type { MouthguardReading } from './protocol';
-import type { MouthguardLink } from './stream';
-import { startMouthguardStream } from './stream';
+import { explainMouthguardError, startMouthguardStream, type MouthguardLink } from './stream';
 
 const PERSIST_MS = 2000;
 
@@ -57,9 +56,8 @@ export function useLiveTelemetry(): LiveTelemetryState {
   const applyReading = useCallback((reading: MouthguardReading) => {
     setActiveMinutes(reading.activeMinutes);
     if (reading.headAcceleration != null) setHeadAccel(reading.headAcceleration);
-    if (reading.heartRate != null) setHeartRate(reading.heartRate);
-    // This board does not send SpO2. A missing value clears the old saved percent.
-    setSpO2(reading.spO2 != null && reading.spO2 > 0 ? reading.spO2 : null);
+    setHeartRate(reading.heartRate);
+    setSpO2(reading.spO2);
     if (reading.bodyTempF != null) setBodyTemp(reading.bodyTempF);
     if (reading.biteForce != null) setBiteForce(reading.biteForce);
   }, []);
@@ -171,11 +169,12 @@ export function useLiveTelemetry(): LiveTelemetryState {
               return;
             }
             // A live link with no packets is the stuck state. RESET used to clear it.
+            // Release firmware can spend the first seconds pairing before any packet.
             silentTimer = setTimeout(() => {
               if (!gotPacket && !stopped) {
                 void link?.stop();
               }
-            }, 3000);
+            }, 20000);
             await new Promise<void>((resolve) => {
               dropSub = bleManager.onDeviceDisconnected(paired.deviceId as string, () => {
                 dropSub?.remove();
@@ -185,7 +184,7 @@ export function useLiveTelemetry(): LiveTelemetryState {
             });
           } catch (e) {
             if (stopped) return;
-            const message = e instanceof Error ? e.message : String(e);
+            const message = explainMouthguardError(e);
             if (!message.toLowerCase().includes('cancel')) {
               setStreamError(message);
             }

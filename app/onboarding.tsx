@@ -1,9 +1,9 @@
 /**
- * Scan for the Smart Mouthguard, read one full sensor set, then go to calibration.
+ * Scan for nearby Bluetooth devices, read one full sensor set, then go to calibration.
  *
- * Scan does not filter by service UUID. The chip advertises its name only.
- * After a tap, stream.ts connects and waits for the heart packet.
- * Temperature, motion, and bite are kept when those sensors report.
+ * Scan does not filter by name or service UUID. After a tap, stream.ts connects
+ * and waits for the heart packet. Temperature, motion, and bite are kept when
+ * those sensors report.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -22,8 +22,7 @@ import { safeGoBack } from '../lib/safeBack';
 import { bleManager } from '../ble/bleManager';
 import { ensureBlePermissions } from '../ble/blePermissions';
 import { savePairedDevice } from '../ble/deviceStorage';
-import { isMouthguardDevice, MOUTHGUARD_NAME } from '../ble/protocol';
-import { disconnectQuietly, waitForFirstReading } from '../ble/stream';
+import { disconnectQuietly, explainMouthguardError, waitForFirstReading } from '../ble/stream';
 import { persistArgonTelemetryRecord } from '../telemetry/localStore';
 import { toBackendPayload } from '../telemetry/types';
 import { postArgonTelemetry } from '../telemetry/upload';
@@ -37,7 +36,15 @@ export default function OnboardingScreen() {
   const [devices, setDevices] = useState<Device[]>([]);
   const devicesMap = useRef<Map<string, Device>>(new Map());
   const scanTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const listTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pairing, setPairing] = useState(false);
+
+  const publishDevices = useCallback(() => {
+    const list = Array.from(devicesMap.current.values()).sort(
+      (a, b) => (b.rssi ?? -999) - (a.rssi ?? -999),
+    );
+    setDevices(list);
+  }, []);
 
   useEffect(() => {
     const sub = bleManager.onStateChange((s) => setBtState(s), true);
@@ -50,11 +57,18 @@ export default function OnboardingScreen() {
       scanTimer.current = null;
     }
     bleManager.stopDeviceScan();
+    if (listTimer.current) {
+      clearTimeout(listTimer.current);
+      listTimer.current = null;
+    }
+    publishDevices();
     setScanning(false);
-  }, []);
+  }, [publishDevices]);
 
   useEffect(() => {
     return () => {
+      if (scanTimer.current) clearTimeout(scanTimer.current);
+      if (listTimer.current) clearTimeout(listTimer.current);
       bleManager.stopDeviceScan();
     };
   }, []);
@@ -63,6 +77,10 @@ export default function OnboardingScreen() {
     if (scanTimer.current) {
       clearTimeout(scanTimer.current);
       scanTimer.current = null;
+    }
+    if (listTimer.current) {
+      clearTimeout(listTimer.current);
+      listTimer.current = null;
     }
     devicesMap.current.clear();
     setDevices([]);
@@ -88,9 +106,8 @@ export default function OnboardingScreen() {
 
     setScanning(true);
 
-    // null = every nearby device. The chip does not advertise its service UUIDs.
-    // allowDuplicates stays on so a later packet that finally includes the
-    // name "Smart Mouthguard" is not thrown away.
+    // null = every nearby device. Nothing is dropped for name or service UUID.
+    // allowDuplicates stays on so a later packet that includes a name is kept.
     bleManager.startDeviceScan(
       null,
       { allowDuplicates: true },
@@ -101,20 +118,33 @@ export default function OnboardingScreen() {
           return;
         }
         if (!device?.id) return;
-        if (!isMouthguardDevice(device)) return;
 
         const prev = devicesMap.current.get(device.id);
-        if (!prev || (device.rssi ?? -999) > (prev.rssi ?? -999)) {
+        const label = device.name ?? device.localName ?? '';
+        const prevLabel = prev?.name ?? prev?.localName ?? '';
+        // A later advertisement often omits the name. Keep the named result.
+        if (!prev || label || !prevLabel) {
           devicesMap.current.set(device.id, device);
-          setDevices(Array.from(devicesMap.current.values()));
+        }
+        const isNew = !prev;
+        const learnedName = Boolean(label) && label !== prevLabel;
+
+        if (isNew || learnedName) {
+          publishDevices();
+          return;
+        }
+
+        if (!listTimer.current) {
+          listTimer.current = setTimeout(() => {
+            listTimer.current = null;
+            publishDevices();
+          }, 400);
         }
       },
     );
 
     scanTimer.current = setTimeout(() => {
-      scanTimer.current = null;
-      bleManager.stopDeviceScan();
-      setScanning(false);
+      stopScan();
     }, SCAN_MS);
   };
 
@@ -122,9 +152,9 @@ export default function OnboardingScreen() {
     setPairing(true);
     stopScan();
     try {
-      const name = device.name ?? device.localName ?? MOUTHGUARD_NAME;
+      const name = device.name ?? device.localName ?? 'Unknown device';
 
-      const { reading, connected } = await waitForFirstReading(device, 18000);
+      const { reading, connected } = await waitForFirstReading(device, 30000);
 
       const metricsReady =
         reading.heartRate != null &&
@@ -155,8 +185,7 @@ export default function OnboardingScreen() {
 
       router.push('/calibration-flow');
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      Alert.alert('Could not read the mouthguard', msg);
+      Alert.alert('Could not read the mouthguard', explainMouthguardError(e));
     } finally {
       setPairing(false);
     }
@@ -196,9 +225,9 @@ export default function OnboardingScreen() {
         <Text style={styles.backText}>←</Text>
       </Pressable>
 
-      <Text style={styles.title}>Connect Smart Mouthguard</Text>
+      <Text style={styles.title}>Connect a device</Text>
       <Text style={styles.sub}>
-        Looks for a device named Smart Mouthguard. After you tap it, the app connects and waits
+        Looks for every nearby Bluetooth device. After you tap one, the app connects and waits
         for heart rate, temperature, motion, and bite force. The chip sends those about once a second
         while the phone is connected.
       </Text>
@@ -225,7 +254,7 @@ export default function OnboardingScreen() {
             <Text style={styles.primaryText}> Scanning… ({Math.round(SCAN_MS / 1000)}s)</Text>
           </View>
         ) : (
-          <Text style={styles.primaryText}>Scan for mouthguard</Text>
+          <Text style={styles.primaryText}>Scan for devices</Text>
         )}
       </Pressable>
 
@@ -242,12 +271,12 @@ export default function OnboardingScreen() {
         ListEmptyComponent={
           <Text style={styles.empty}>
             {scanning
-              ? 'Looking for Smart Mouthguard…'
-              : 'No mouthguard yet. Power the board, wait until it prints Advertising, then scan again.'}
+              ? 'Looking for nearby Bluetooth devices…'
+              : 'No devices yet. Power the board, wait until it prints Advertising, then scan again.'}
           </Text>
         }
         renderItem={({ item }) => {
-          const label = item.name ?? item.localName ?? MOUTHGUARD_NAME;
+          const label = item.name ?? item.localName ?? 'Unknown device';
           return (
             <Pressable
               style={({ pressed }) => [styles.deviceRow, pressed && styles.deviceRowPressed]}
@@ -256,7 +285,7 @@ export default function OnboardingScreen() {
             >
               <Text style={styles.deviceName}>{label}</Text>
               <Text style={styles.deviceMeta}>
-                Smart Mouthguard · RSSI {item.rssi ?? '—'}
+                {item.id} · RSSI {item.rssi ?? '—'}
               </Text>
             </Pressable>
           );

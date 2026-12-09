@@ -1,14 +1,16 @@
 /**
  * Smart Mouthguard Bluetooth protocol.
  *
- * The dev kit is an nRF52840 running Adafruit Bluefruit. It advertises as
- * "Smart Mouthguard" and, once a phone is connected, sends four binary
- * packets about once a second. This file is the only place that knows the
- * UUIDs and how those bytes turn into numbers.
+ * Matches the Zephyr mouthguard app on USF-SHIELD-Lab/smart-mouthguard
+ * branch zephyr-firmware. The board advertises as "Smart Mouthguard" and
+ * sends four binary packets. Heart rate and temperature are about once a
+ * second. Motion and bite force are about 10 times a second.
+ * This file is the only place that knows the UUIDs and how those bytes
+ * turn into numbers.
  *
  * How a reading gets to the screen:
- *   1. Onboarding scans every nearby device and keeps the one named Mouthguard.
- *      Service UUIDs are not in the advertisement, so the scan cannot filter on them.
+ *   1. Onboarding scans every nearby device and lists all of them.
+ *      Service UUIDs are not in the advertisement, so the scan does not filter on them.
  *   2. stream.ts connects, asks for a larger packet size, and subscribes.
  *   3. Each update arrives as base64. bytes.ts turns that into raw bytes.
  *   4. decodePacket() below reads one packet (heart, temperature, motion, or bite).
@@ -17,8 +19,6 @@
  *   6. About every 2 seconds the dashboard saves readingToLine() so History
  *      can load it later with parseStoredLine().
  */
-import type { Device } from 'react-native-ble-plx';
-
 export const MOUTHGUARD_NAME = 'Smart Mouthguard';
 
 /** GATT ids from GS/GS.ino. Temperature uses indicate; the other three use notify. */
@@ -56,7 +56,7 @@ export type MouthguardReading = {
   headAcceleration: number | null;
   /** Beats per minute. Null when that sensor is not attached or has not reported. */
   heartRate: number | null;
-  /** Percent. Null when no pulse-ox sensor is attached. */
+  /** Percent. Null when the heart packet says 0, which means no reading. */
   spO2: number | null;
   /** Degrees Fahrenheit, converted from the chip's Celsius × 100. */
   bodyTempF: number | null;
@@ -70,7 +70,10 @@ export type MouthguardReading = {
 
 export type PacketUpdate = {
   millis: number;
-  heartRate?: number;
+  /** Beats per minute, or null when the packet says 0 (no contact). */
+  heartRate?: number | null;
+  /** Percent, or null when the packet says 0 (no reading). */
+  spO2?: number | null;
   bodyTempF?: number;
   headAcceleration?: number;
   biteForce?: number;
@@ -102,7 +105,9 @@ function accelerationG(x: number, y: number, z: number, countsPerMs2: number): n
  *
  * Layout matches the packed structs on the chip. The nRF52840 is little-endian.
  *
- * heart (5 bytes):        uint8 bpm, uint32 millis
+ * heart (6 bytes):        uint8 bpm, uint32 millis, uint8 spo2
+ *                         A 5-byte packet is the older layout and still loads.
+ *                         bpm 0 and spo2 0 mean no reading.
  * temperature (6 bytes):  int16 Celsius×100, uint32 millis
  * motion (32 bytes):      int16 gyro[3], accel16[3], accel200[3], mag[3],
  *                         uint16 biteL, uint16 biteR, uint32 millis
@@ -113,10 +118,16 @@ export function decodePacket(kind: PacketKind, bytes: Uint8Array): PacketUpdate 
 
   if (kind === 'heart') {
     if (bytes.length < 5) return null;
-    return {
-      heartRate: view.getUint8(0),
+    const bpm = view.getUint8(0);
+    const update: PacketUpdate = {
+      heartRate: bpm === 0 ? null : bpm,
       millis: view.getUint32(1, true),
     };
+    if (bytes.length >= 6) {
+      const spo2 = view.getUint8(5);
+      update.spO2 = spo2 === 0 ? null : spo2;
+    }
+    return update;
   }
 
   if (kind === 'temperature') {
@@ -153,17 +164,12 @@ export function decodePacket(kind: PacketKind, bytes: Uint8Array): PacketUpdate 
   };
 }
 
-/** True when a scan result is our board. Match the advertised name, not a service id. */
-export function isMouthguardDevice(device: Device): boolean {
-  const name = `${device.name ?? ''} ${device.localName ?? ''}`.toLowerCase();
-  return name.includes('mouthguard');
-}
-
 export function readingToLine(reading: {
   millis: number;
   activeMinutes: number;
   headAcceleration: number | null;
   heartRate: number | null;
+  spO2: number | null;
   bodyTempF: number | null;
   biteForce: number | null;
 }): string {
@@ -172,7 +178,7 @@ export function readingToLine(reading: {
     reading.activeMinutes,
     reading.headAcceleration ?? 0,
     reading.heartRate ?? 0,
-    0,
+    reading.spO2 ?? 0,
     reading.bodyTempF ?? 0,
     reading.biteForce ?? 0,
   ].join(',');

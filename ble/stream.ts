@@ -92,7 +92,8 @@ async function listen(device: Device, onSample: SampleHandler): Promise<() => vo
           seen[channel.kind] = true;
           reading.millis = update.millis;
           reading.activeMinutes = Math.max(0, Math.floor(update.millis / 60000));
-          if (update.heartRate != null) reading.heartRate = update.heartRate;
+          if (update.heartRate !== undefined) reading.heartRate = update.heartRate;
+          if (update.spO2 !== undefined) reading.spO2 = update.spO2;
           if (update.bodyTempF != null) reading.bodyTempF = update.bodyTempF;
           if (update.headAcceleration != null) reading.headAcceleration = update.headAcceleration;
           if (update.biteForce != null) reading.biteForce = update.biteForce;
@@ -134,7 +135,7 @@ export async function startMouthguardStream(
 
     await bleManager.cancelDeviceConnection(deviceId).catch(() => {});
     const device = await bleManager.connectToDevice(deviceId, {
-      timeout: 12000,
+      timeout: 20000,
       requestMTU: 185,
       refreshGatt: 'OnConnected',
     });
@@ -175,9 +176,9 @@ export async function startMouthguardStream(
  */
 export async function waitForFirstReading(
   device: Device,
-  timeoutMs = 15000,
+  timeoutMs = 30000,
 ): Promise<{ connected: Device; reading: MouthguardReading }> {
-  const connected = await device.connect();
+  const connected = await device.connect({ timeout: 20000, requestMTU: 185 });
   await prepare(connected);
 
   return new Promise((resolve, reject) => {
@@ -201,15 +202,18 @@ export async function waitForFirstReading(
       finish(
         false,
         undefined,
-        new Error('Timed out waiting for sensor data. Keep the mouthguard on and close to the phone.'),
+        new Error(
+          'Timed out waiting for sensor data. Keep the mouthguard close to the phone. If it asks to pair, put it on the charger and try again.',
+        ),
       );
     }, timeoutMs);
 
     void listen(connected, (reading) => {
       // Wait for every packet. Stopping on heart alone made the phone hang up
       // before temperature, motion, and bite arrived.
+      // ready is the heart packet, including bpm 0 (no mouth contact yet).
       if (
-        reading.heartRate != null &&
+        reading.ready &&
         reading.bodyTempF != null &&
         reading.headAcceleration != null &&
         reading.biteForce != null
@@ -224,6 +228,15 @@ export async function waitForFirstReading(
       unsubscribe = stop;
     });
   });
+}
+
+/** Release firmware drops a link that never encrypts. The charger opens pairing. */
+export function explainMouthguardError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/auth|pair|encrypt|secur|bond|insufficient/i.test(message)) {
+    return 'Pairing was refused. Put the mouthguard on its charger, then connect again.';
+  }
+  return message;
 }
 
 export async function disconnectQuietly(device: Device): Promise<void> {
