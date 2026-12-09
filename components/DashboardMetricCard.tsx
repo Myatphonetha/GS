@@ -8,6 +8,7 @@ import { theme } from '../theme';
 type Props = {
   label: string;
   value: string;
+  hint?: string;
   valueColor?: string;
   icon: keyof typeof MaterialCommunityIcons.glyphMap;
   iconColor?: string;
@@ -17,6 +18,7 @@ type Props = {
 export function DashboardMetricCard({
   label,
   value,
+  hint,
   valueColor = theme.text,
   icon,
   iconColor = theme.primary,
@@ -39,6 +41,7 @@ export function DashboardMetricCard({
 
       <Text style={styles.label}>{label}</Text>
       <Text style={[styles.value, { color: valueColor }]}>{value}</Text>
+      {hint ? <Text style={styles.hint}>{hint}</Text> : null}
     </View>
   );
 }
@@ -78,5 +81,11 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '700',
     textAlign: 'center',
+  },
+  hint: {
+    fontSize: 11,
+    color: theme.muted,
+    textAlign: 'center',
+    marginTop: 4,
   },
 });

@@ -11,15 +11,8 @@ import { HistoryModePrompt } from '../components/HistoryModePrompt';
 import { useLiveTelemetry } from '../ble/useLiveTelemetry';
 import { useModeChangePrompt } from '../modes/useModeChangePrompt';
 import { useUsageMode } from '../modes/useUsageMode';
-import { USAGE_MODE_LABELS, USAGE_MODES, type UsageMode } from '../modes/storage';
+import { USAGE_MODE_LABELS, USAGE_MODES } from '../modes/storage';
 import { theme } from '../theme';
-
-function concussionRisk(headAccel: number | null): { label: string; color: string } {
-  if (headAccel == null) return { label: '—', color: theme.muted };
-  if (headAccel >= 120) return { label: 'High', color: theme.danger };
-  if (headAccel >= 90) return { label: 'Moderate', color: theme.warning };
-  return { label: 'Low', color: theme.primary };
-}
 
 function zoneHr(hr: number): string {
   if (hr >= 190) return theme.danger;
@@ -34,43 +27,29 @@ function zoneSpo2(v: number): string {
   return theme.primary;
 }
 
-function zoneTemp(t: number): string {
-  if (t > 100.4) return theme.danger;
-  if (t >= 100) return theme.warning;
-  if (t > 99.5) return theme.warning;
+function zoneTempC(t: number): string {
+  if (t > 38) return theme.danger;
+  if (t >= 37.8) return theme.warning;
   return theme.primary;
 }
 
-function zoneBite(n: number): string {
-  // Current firmware force is about 0–1.2. Older saved samples used whole Newtons.
-  if (n >= 10) {
-    if (n > 300) return theme.danger;
-    if (n >= 200) return theme.warning;
-    return theme.primary;
-  }
-  if (n > 1) return theme.danger;
-  if (n >= 0.6) return theme.warning;
-  return theme.primary;
+function batteryHint(status: {
+  onCharger: boolean;
+  batteryPresent: boolean;
+  charging: boolean;
+  chargeFull: boolean;
+  chargeError: boolean;
+  batteryMv: number;
+} | null): string | undefined {
+  if (!status) return undefined;
+  const volts = `${(status.batteryMv / 1000).toFixed(2)} V`;
+  if (!status.batteryPresent) return 'no battery detected';
+  if (status.chargeError) return `charger fault · ${volts}`;
+  if (status.charging) return `charging · ${volts}`;
+  if (status.chargeFull) return `fully charged · ${volts}`;
+  if (status.onCharger) return `on the charger · ${volts}`;
+  return `on battery · ${volts}`;
 }
-
-function formatBite(n: number): string {
-  return n >= 10 ? `${Math.round(n)} N` : `${n.toFixed(2)} N`;
-}
-
-type MetricKey =
-  | 'sport'
-  | 'headAccel'
-  | 'concussionRisk'
-  | 'heartRate'
-  | 'spO2'
-  | 'bodyTemp'
-  | 'biteForce';
-
-const MODE_CARD_ORDER: Record<UsageMode, MetricKey[]> = {
-  game: ['headAccel', 'concussionRisk', 'biteForce', 'heartRate', 'spO2', 'bodyTemp', 'sport'],
-  training: ['heartRate', 'headAccel', 'concussionRisk', 'spO2', 'bodyTemp', 'biteForce', 'sport'],
-  sleep: ['heartRate', 'spO2', 'bodyTemp', 'headAccel', 'concussionRisk', 'biteForce', 'sport'],
-};
 
 export default function DashboardScreen() {
   const {
@@ -78,10 +57,15 @@ export default function DashboardScreen() {
     streamLive,
     streamError,
     headAccel,
+    rotationDps,
+    impactG,
     heartRate,
     spO2,
-    bodyTemp,
-    biteForce,
+    bodyTempC,
+    biteLeft,
+    biteRight,
+    batteryPercent,
+    deviceStatus,
   } = useLiveTelemetry();
 
   const { usageMode, selectMode } = useUsageMode(streamLive);
@@ -91,67 +75,72 @@ export default function DashboardScreen() {
     (mode) => void selectMode(mode),
   );
 
-  const risk = concussionRisk(headAccel);
   const statusLabel = streamLive ? 'Live' : connected ? 'Paired' : 'Not paired';
   const statusColor = streamLive || connected ? theme.primary : theme.muted;
 
-  const cards: Record<MetricKey, ReactNode> = {
-    sport: <DashboardMetricCard key="sport" label="Sport" value="Football" icon="run" />,
-    headAccel: (
-      <DashboardMetricCard
-        key="headAccel"
-        label="Head Acceleration"
-        value={headAccel == null ? '—' : `${headAccel.toFixed(1)}g`}
-        icon="football-helmet"
-      />
-    ),
-    concussionRisk: (
-      <DashboardMetricCard
-        key="concussionRisk"
-        label="Concussion Risk"
-        value={risk.label}
-        valueColor={risk.color}
-        icon="alert"
-        iconColor={theme.danger}
-      />
-    ),
-    heartRate: (
-      <DashboardMetricCard
-        key="heartRate"
-        label="Heart Rate"
-        value={heartRate == null ? '—' : `${heartRate} BPM`}
-        valueColor={heartRate == null ? theme.muted : zoneHr(heartRate)}
-        icon="heart-pulse"
-      />
-    ),
-    spO2: (
-      <DashboardMetricCard
-        key="spO2"
-        label="SpO2"
-        value={spO2 == null || spO2 <= 0 ? '—' : `${spO2}%`}
-        valueColor={spO2 == null || spO2 <= 0 ? theme.muted : zoneSpo2(spO2)}
-        icon="molecule-co2"
-      />
-    ),
-    bodyTemp: (
-      <DashboardMetricCard
-        key="bodyTemp"
-        label="Body Temperature"
-        value={bodyTemp == null ? '—' : `${bodyTemp.toFixed(1)} °F`}
-        valueColor={bodyTemp == null ? theme.muted : zoneTemp(bodyTemp)}
-        icon="thermometer"
-      />
-    ),
-    biteForce: (
-      <DashboardMetricCard
-        key="biteForce"
-        label="Bite Force"
-        value={biteForce == null ? '—' : formatBite(biteForce)}
-        valueColor={biteForce == null ? theme.muted : zoneBite(biteForce)}
-        icon="tooth"
-      />
-    ),
-  };
+  const dash = '—';
+  const cards: ReactNode[] = [
+    <DashboardMetricCard
+      key="temp"
+      label="Temperature"
+      value={bodyTempC == null ? dash : `${bodyTempC.toFixed(1)} °C`}
+      valueColor={bodyTempC == null ? theme.muted : zoneTempC(bodyTempC)}
+      icon="thermometer"
+    />,
+    <DashboardMetricCard
+      key="hr"
+      label="Heart rate"
+      value={heartRate == null ? dash : `${heartRate} bpm`}
+      valueColor={heartRate == null ? theme.muted : zoneHr(heartRate)}
+      icon="heart-pulse"
+    />,
+    <DashboardMetricCard
+      key="spo2"
+      label="Blood oxygen"
+      value={spO2 == null ? dash : `${spO2} %`}
+      hint="uncalibrated estimate"
+      valueColor={spO2 == null ? theme.muted : zoneSpo2(spO2)}
+      icon="water-percent"
+    />,
+    <DashboardMetricCard
+      key="biteL"
+      label="Bite force, left"
+      value={biteLeft == null ? dash : `${biteLeft.toFixed(1)} lbf`}
+      icon="tooth"
+    />,
+    <DashboardMetricCard
+      key="biteR"
+      label="Bite force, right"
+      value={biteRight == null ? dash : `${biteRight.toFixed(1)} lbf`}
+      icon="tooth"
+    />,
+    <DashboardMetricCard
+      key="accel"
+      label="Acceleration"
+      value={headAccel == null ? dash : `${headAccel.toFixed(2)} g`}
+      icon="axis-arrow"
+    />,
+    <DashboardMetricCard
+      key="gyro"
+      label="Rotation rate"
+      value={rotationDps == null ? dash : `${Math.round(rotationDps)} °/s`}
+      icon="rotate-orbit"
+    />,
+    <DashboardMetricCard
+      key="impact"
+      label="Largest impact shown"
+      value={impactG == null ? dash : `${impactG} g`}
+      hint="in the last 2 min"
+      icon="flash"
+    />,
+    <DashboardMetricCard
+      key="battery"
+      label="Battery"
+      value={batteryPercent == null ? dash : `${batteryPercent} %`}
+      hint={batteryHint(deviceStatus)}
+      icon="battery"
+    />,
+  ];
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -225,8 +214,31 @@ export default function DashboardScreen() {
             </Text>
           </View>
 
-          <View style={styles.grid}>
-            {MODE_CARD_ORDER[usageMode].map((key) => cards[key])}
+          <View style={styles.grid}>{cards}</View>
+
+          <View style={styles.devices}>
+            <Text style={styles.devicesTitle}>
+              Devices on the board
+              <Text style={styles.devicesNote}>
+                {deviceStatus
+                  ? `  ${deviceStatus.devices.filter((device) => device.ok).length} of ${deviceStatus.devices.length} responding`
+                  : '  waiting for the device'}
+              </Text>
+            </Text>
+            {deviceStatus?.safeMode ? (
+              <Text style={styles.safeMode}>SAFE MODE: sensors are off</Text>
+            ) : null}
+            {deviceStatus
+              ? deviceStatus.devices.map((device) => (
+                  <View key={device.name} style={styles.deviceRow}>
+                    <View style={[styles.deviceDot, device.ok ? styles.deviceDotOk : styles.deviceDotBad]} />
+                    <Text style={styles.deviceName}>{device.name}</Text>
+                    <Text style={[styles.deviceState, !device.ok && styles.deviceStateBad]}>
+                      {device.ok ? 'responding' : 'no response'}
+                    </Text>
+                  </View>
+                ))
+              : null}
           </View>
         </ScrollView>
         <DashboardBottomNav role="athlete" />
@@ -345,5 +357,51 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 12,
     justifyContent: 'space-between',
+  },
+  devices: {
+    marginTop: 16,
+    backgroundColor: theme.surface,
+    borderRadius: 20,
+    padding: 14,
+    gap: 8,
+  },
+  devicesTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: theme.text,
+  },
+  devicesNote: {
+    fontWeight: '400',
+    color: theme.muted,
+  },
+  safeMode: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: theme.danger,
+  },
+  deviceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  deviceDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+  },
+  deviceDotOk: { backgroundColor: theme.primary },
+  deviceDotBad: { backgroundColor: theme.danger },
+  deviceName: {
+    flex: 1,
+    fontSize: 13,
+    color: theme.text,
+  },
+  deviceState: {
+    fontSize: 12,
+    color: theme.muted,
+  },
+  deviceStateBad: {
+    color: theme.danger,
+    fontWeight: '700',
   },
 });

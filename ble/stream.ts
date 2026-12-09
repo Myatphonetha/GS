@@ -19,12 +19,19 @@ import type { Device, Subscription } from 'react-native-ble-plx';
 import { bleManager } from './bleManager';
 import { base64ToBytes } from './bytes';
 import {
+  decodeBatteryPercent,
+  decodeDeviceStatus,
   decodePacket,
   MOUTHGUARD_CHANNELS,
   readingToLine,
   type MouthguardReading,
   type PacketKind,
 } from './protocol';
+
+const BATTERY_SERVICE = '0000180f-0000-1000-8000-00805f9b34fb';
+const BATTERY_CHAR = '00002a19-0000-1000-8000-00805f9b34fb';
+const DIAG_SERVICE = '63516b63-6f00-4e40-8145-e1bca41be346';
+const DIAG_CHAR = '14cee3c0-a770-43c3-af60-4a56bb38e082';
 
 export type MouthguardLink = {
   device: Device;
@@ -64,10 +71,17 @@ async function listen(device: Device, onSample: SampleHandler): Promise<() => vo
     millis: 0,
     activeMinutes: 0,
     headAcceleration: null,
+    rotationDps: null,
+    highG: null,
     heartRate: null,
     spO2: null,
+    bodyTempC: null,
     bodyTempF: null,
+    biteLeft: null,
+    biteRight: null,
     biteForce: null,
+    batteryPercent: null,
+    deviceStatus: null,
     ready: false,
     raw: '',
   };
@@ -90,12 +104,19 @@ async function listen(device: Device, onSample: SampleHandler): Promise<() => vo
           if (!update) return;
 
           seen[channel.kind] = true;
-          reading.millis = update.millis;
-          reading.activeMinutes = Math.max(0, Math.floor(update.millis / 60000));
+          if (update.millis != null) {
+            reading.millis = update.millis;
+            reading.activeMinutes = Math.max(0, Math.floor(update.millis / 60000));
+          }
           if (update.heartRate !== undefined) reading.heartRate = update.heartRate;
           if (update.spO2 !== undefined) reading.spO2 = update.spO2;
+          if (update.bodyTempC != null) reading.bodyTempC = update.bodyTempC;
           if (update.bodyTempF != null) reading.bodyTempF = update.bodyTempF;
           if (update.headAcceleration != null) reading.headAcceleration = update.headAcceleration;
+          if (update.rotationDps != null) reading.rotationDps = update.rotationDps;
+          if (update.highG != null) reading.highG = update.highG;
+          if (update.biteLeft != null) reading.biteLeft = update.biteLeft;
+          if (update.biteRight != null) reading.biteRight = update.biteRight;
           if (update.biteForce != null) reading.biteForce = update.biteForce;
           reading.ready = seen.heart;
           reading.raw = readingToLine(reading);
@@ -111,7 +132,56 @@ async function listen(device: Device, onSample: SampleHandler): Promise<() => vo
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
 
+  const publish = () => onSample({ ...reading });
+
+  try {
+    const battery = await device.readCharacteristicForService(BATTERY_SERVICE, BATTERY_CHAR);
+    const percent = battery?.value ? decodeBatteryPercent(base64ToBytes(battery.value)) : null;
+    if (percent != null) {
+      reading.batteryPercent = percent;
+      publish();
+    }
+  } catch {
+    /* The battery service is missing until this firmware image includes it. */
+  }
+
+  try {
+    subscriptions.push(
+      device.monitorCharacteristicForService(
+        BATTERY_SERVICE,
+        BATTERY_CHAR,
+        (_error, characteristic) => {
+          if (!characteristic?.value) return;
+          const percent = decodeBatteryPercent(base64ToBytes(characteristic.value));
+          if (percent == null) return;
+          reading.batteryPercent = percent;
+          publish();
+        },
+        'mouthguard-battery',
+        'notification',
+      ),
+    );
+  } catch {
+    /* Keep the sensor stream up when this image has no battery characteristic. */
+  }
+
+  const pullStatus = async () => {
+    try {
+      const value = await device.readCharacteristicForService(DIAG_SERVICE, DIAG_CHAR);
+      if (!value?.value) return;
+      const status = decodeDeviceStatus(base64ToBytes(value.value));
+      if (!status) return;
+      reading.deviceStatus = status;
+      publish();
+    } catch {
+      /* Older images have no diagnostics characteristic. */
+    }
+  };
+  void pullStatus();
+  const statusTimer = setInterval(() => void pullStatus(), 2000);
+
   return () => {
+    clearInterval(statusTimer);
     for (const subscription of subscriptions) {
       try {
         subscription.remove();

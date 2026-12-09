@@ -9,8 +9,8 @@
  * turn into numbers.
  *
  * How a reading gets to the screen:
- *   1. Onboarding scans every nearby device and lists all of them.
- *      Service UUIDs are not in the advertisement, so the scan does not filter on them.
+ *   1. Onboarding scans nearby devices and keeps the one named Smart Mouthguard.
+ *      Service UUIDs are not required for that match.
  *   2. stream.ts connects, asks for a larger packet size, and subscribes.
  *   3. Each update arrives as base64. bytes.ts turns that into raw bytes.
  *   4. decodePacket() below reads one packet (heart, temperature, motion, or bite).
@@ -19,7 +19,17 @@
  *   6. About every 2 seconds the dashboard saves readingToLine() so History
  *      can load it later with parseStoredLine().
  */
+import type { Device } from 'react-native-ble-plx';
+
 export const MOUTHGUARD_NAME = 'Smart Mouthguard';
+
+/** True when the advertisement name is exactly "Smart Mouthguard". */
+export function isMouthguardDevice(device: Device): boolean {
+  const target = MOUTHGUARD_NAME.toLowerCase();
+  const name = (device.name ?? '').trim().toLowerCase();
+  const localName = (device.localName ?? '').trim().toLowerCase();
+  return name === target || localName === target;
+}
 
 /** GATT ids from GS/GS.ino. Temperature uses indicate; the other three use notify. */
 export const MOUTHGUARD_CHANNELS = [
@@ -52,34 +62,87 @@ export type MouthguardReading = {
   /** millis() on the chip since it booted. */
   millis: number;
   activeMinutes: number;
-  /** Vector length of the ±16 g accelerometer, in g. About 1 at rest. */
+  /** Length of the ±16 g acceleration vector, in g. About 1 at rest. */
   headAcceleration: number | null;
+  /** Length of the gyroscope vector, in degrees per second. */
+  rotationDps: number | null;
+  /** Length of the high-g peak vector in this packet, in g. */
+  highG: number | null;
   /** Beats per minute. Null when that sensor is not attached or has not reported. */
   heartRate: number | null;
   /** Percent. Null when the heart packet says 0, which means no reading. */
   spO2: number | null;
-  /** Degrees Fahrenheit, converted from the chip's Celsius × 100. */
+  /** Degrees Celsius from the chip's Celsius × 100. */
+  bodyTempC: number | null;
+  /** Degrees Fahrenheit, converted from bodyTempC. */
   bodyTempF: number | null;
-  /** Left bite sensor. Firmware stores force × 100; we divide by 100. */
+  /** Left bite, pounds-force. The chip sends force × 100. */
+  biteLeft: number | null;
+  /** Right bite, pounds-force. */
+  biteRight: number | null;
+  /** Larger of the two bite readings. Kept for history and activity detection. */
   biteForce: number | null;
+  /** Standard Battery Service percent. Null until that characteristic is read. */
+  batteryPercent: number | null;
+  /** Diagnostics characteristic. Null on firmware that does not expose it. */
+  deviceStatus: DeviceStatus | null;
   /** True after the heart packet has arrived. Other sensors fill in as they report. */
   ready: boolean;
   /** Comma line saved for History. Same columns as older samples. */
   raw: string;
 };
 
+export type BoardDevice = {
+  name: string;
+  ok: boolean;
+};
+
+/** Which chips answered, plus charger and battery, from the diagnostics value. */
+export type DeviceStatus = {
+  onCharger: boolean;
+  safeMode: boolean;
+  batteryPresent: boolean;
+  charging: boolean;
+  chargeFull: boolean;
+  chargeError: boolean;
+  batteryMv: number;
+  devices: BoardDevice[];
+};
+
 export type PacketUpdate = {
-  millis: number;
+  millis?: number;
   /** Beats per minute, or null when the packet says 0 (no contact). */
   heartRate?: number | null;
   /** Percent, or null when the packet says 0 (no reading). */
   spO2?: number | null;
+  bodyTempC?: number;
   bodyTempF?: number;
   headAcceleration?: number;
+  rotationDps?: number;
+  highG?: number;
+  biteLeft?: number;
+  biteRight?: number;
   biteForce?: number;
 };
 
 const GRAVITY = 9.80665;
+/** Same scales as tools/smgview/protocol.py on the zephyr-firmware branch. */
+const ACCEL16_COUNTS_PER_G = GRAVITY * 100;
+const ACCEL200_COUNTS_PER_G = 81.92;
+const GYRO_DPS_PER_COUNT = 0.1;
+
+const DIAG_DEVICES: { bit: number; name: string }[] = [
+  { bit: 0, name: 'ICM-20948, left' },
+  { bit: 1, name: 'ICM-20948, right' },
+  { bit: 6, name: 'Magnetometer, left' },
+  { bit: 7, name: 'Magnetometer, right' },
+  { bit: 2, name: 'ADXL375, left' },
+  { bit: 3, name: 'ADXL375, right' },
+  { bit: 4, name: 'ADS1015, left' },
+  { bit: 5, name: 'ADS1015, right' },
+  { bit: 8, name: 'MAX30102' },
+  { bit: 9, name: 'W25Q64JW flash' },
+];
 
 function round1(value: number): number {
   return Math.round(value * 10) / 10;
@@ -93,10 +156,8 @@ function viewOf(bytes: Uint8Array): DataView {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
-/** Length of a 3-axis acceleration vector, converted from m/s² counts into g. */
-function accelerationG(x: number, y: number, z: number, countsPerMs2: number): number {
-  const ms2 = Math.hypot(x / countsPerMs2, y / countsPerMs2, z / countsPerMs2);
-  return round2(ms2 / GRAVITY);
+function vectorLength(x: number, y: number, z: number, scale: number): number {
+  return Math.hypot(x * scale, y * scale, z * scale);
 }
 
 /**
@@ -109,9 +170,12 @@ function accelerationG(x: number, y: number, z: number, countsPerMs2: number): n
  *                         A 5-byte packet is the older layout and still loads.
  *                         bpm 0 and spo2 0 mean no reading.
  * temperature (6 bytes):  int16 Celsius×100, uint32 millis
- * motion (32 bytes):      int16 gyro[3], accel16[3], accel200[3], mag[3],
+ * motion (32 bytes):      int16 gyro[3] at 0.1 °/s, accel16[3] at m/s²×100,
+ *                         accel200[3] at 81.92 counts/g, mag[3],
  *                         uint16 biteL, uint16 biteR, uint32 millis
- * bite (8 bytes):         int16 left×100, int16 right×100, uint32 millis
+ *                         The first 18 bytes are enough for rotation, acceleration,
+ *                         and the high-g peak.
+ * bite (8 bytes):         int16 left×100 lbf, int16 right×100 lbf, uint32 millis
  */
 export function decodePacket(kind: PacketKind, bytes: Uint8Array): PacketUpdate | null {
   const view = viewOf(bytes);
@@ -133,34 +197,78 @@ export function decodePacket(kind: PacketKind, bytes: Uint8Array): PacketUpdate 
   if (kind === 'temperature') {
     if (bytes.length < 6) return null;
     const celsius = view.getInt16(0, true) / 100;
-    const fahrenheit = (celsius * 9) / 5 + 32;
     return {
-      bodyTempF: round1(fahrenheit),
+      bodyTempC: round1(celsius),
+      bodyTempF: round1((celsius * 9) / 5 + 32),
       millis: view.getUint32(2, true),
     };
   }
 
   if (kind === 'bite') {
     if (bytes.length < 8) return null;
-    const left = view.getInt16(0, true) / 100;
-    const right = view.getInt16(2, true) / 100;
-    // The loop on the chip fills left_bite only. If both are present, keep the larger one.
+    const left = round1(view.getInt16(0, true) / 100);
+    const right = round1(view.getInt16(2, true) / 100);
     return {
+      biteLeft: left,
+      biteRight: right,
       biteForce: round2(Math.max(left, right)),
       millis: view.getUint32(4, true),
     };
   }
 
-  if (bytes.length < 32) return null;
-  // ±16 g accelerometer is m/s² × 100 (offsets 6, 8, 10). That fits in int16
-  // across the sensor's real range. The high-g axes are × 1000 and overflow
-  // int16 above about 3 g, so the dashboard number uses the 16 g sensor.
-  const x = view.getInt16(6, true);
-  const y = view.getInt16(8, true);
-  const z = view.getInt16(10, true);
+  if (bytes.length < 18) return null;
+  const update: PacketUpdate = {
+    rotationDps: round1(
+      vectorLength(view.getInt16(0, true), view.getInt16(2, true), view.getInt16(4, true), GYRO_DPS_PER_COUNT),
+    ),
+    headAcceleration: round2(
+      vectorLength(
+        view.getInt16(6, true),
+        view.getInt16(8, true),
+        view.getInt16(10, true),
+        1 / ACCEL16_COUNTS_PER_G,
+      ),
+    ),
+    highG: round2(
+      vectorLength(
+        view.getInt16(12, true),
+        view.getInt16(14, true),
+        view.getInt16(16, true),
+        1 / ACCEL200_COUNTS_PER_G,
+      ),
+    ),
+  };
+  if (bytes.length >= 32) update.millis = view.getUint32(28, true);
+  return update;
+}
+
+/** One byte from the standard Battery Service. */
+export function decodeBatteryPercent(bytes: Uint8Array): number | null {
+  if (bytes.length < 1) return null;
+  const percent = bytes[0];
+  if (percent > 100) return null;
+  return percent;
+}
+
+/** 10-byte diagnostics value. Returns null when the firmware does not send version 1. */
+export function decodeDeviceStatus(bytes: Uint8Array): DeviceStatus | null {
+  if (bytes.length < 10) return null;
+  const view = viewOf(bytes);
+  if (view.getUint8(0) !== 1) return null;
+  const flags = view.getUint8(1);
+  const ok = view.getUint16(2, true);
   return {
-    headAcceleration: accelerationG(x, y, z, 100),
-    millis: view.getUint32(28, true),
+    onCharger: (flags & 1) !== 0,
+    safeMode: (flags & 2) !== 0,
+    batteryPresent: (flags & 8) !== 0,
+    charging: (flags & 16) !== 0,
+    chargeFull: (flags & 32) !== 0,
+    chargeError: (flags & 64) !== 0,
+    batteryMv: view.getUint16(4, true),
+    devices: DIAG_DEVICES.map((device) => ({
+      name: device.name,
+      ok: (ok & (1 << device.bit)) !== 0,
+    })),
   };
 }
 

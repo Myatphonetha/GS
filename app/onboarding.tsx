@@ -1,7 +1,7 @@
 /**
- * Scan for nearby Bluetooth devices, read one full sensor set, then go to calibration.
+ * Scan for Smart Mouthguard, read one full sensor set, then go to calibration.
  *
- * Scan does not filter by name or service UUID. After a tap, stream.ts connects
+ * The scan keeps only that advertised name. After a tap, stream.ts connects
  * and waits for the heart packet. Temperature, motion, and bite are kept when
  * those sensors report.
  */
@@ -22,6 +22,7 @@ import { safeGoBack } from '../lib/safeBack';
 import { bleManager } from '../ble/bleManager';
 import { ensureBlePermissions } from '../ble/blePermissions';
 import { savePairedDevice } from '../ble/deviceStorage';
+import { isMouthguardDevice, MOUTHGUARD_NAME } from '../ble/protocol';
 import { disconnectQuietly, explainMouthguardError, waitForFirstReading } from '../ble/stream';
 import { persistArgonTelemetryRecord } from '../telemetry/localStore';
 import { toBackendPayload } from '../telemetry/types';
@@ -106,8 +107,9 @@ export default function OnboardingScreen() {
 
     setScanning(true);
 
-    // null = every nearby device. Nothing is dropped for name or service UUID.
-    // allowDuplicates stays on so a later packet that includes a name is kept.
+    // null = do not filter by service UUID. The name check below keeps
+    // "Smart Mouthguard" only. allowDuplicates stays on so a later packet
+    // that finally includes that name is not thrown away.
     bleManager.startDeviceScan(
       null,
       { allowDuplicates: true },
@@ -117,7 +119,7 @@ export default function OnboardingScreen() {
           Alert.alert('Scan error', String(error.message ?? error));
           return;
         }
-        if (!device?.id) return;
+        if (!device?.id || !isMouthguardDevice(device)) return;
 
         const prev = devicesMap.current.get(device.id);
         const label = device.name ?? device.localName ?? '';
@@ -152,7 +154,7 @@ export default function OnboardingScreen() {
     setPairing(true);
     stopScan();
     try {
-      const name = device.name ?? device.localName ?? 'Unknown device';
+      const name = device.name ?? device.localName ?? MOUTHGUARD_NAME;
 
       const { reading, connected } = await waitForFirstReading(device, 30000);
 
@@ -225,9 +227,9 @@ export default function OnboardingScreen() {
         <Text style={styles.backText}>←</Text>
       </Pressable>
 
-      <Text style={styles.title}>Connect a device</Text>
+      <Text style={styles.title}>Connect Smart Mouthguard</Text>
       <Text style={styles.sub}>
-        Looks for every nearby Bluetooth device. After you tap one, the app connects and waits
+        Looks for a device named Smart Mouthguard. After you tap it, the app connects and waits
         for heart rate, temperature, motion, and bite force. The chip sends those about once a second
         while the phone is connected.
       </Text>
@@ -254,7 +256,7 @@ export default function OnboardingScreen() {
             <Text style={styles.primaryText}> Scanning… ({Math.round(SCAN_MS / 1000)}s)</Text>
           </View>
         ) : (
-          <Text style={styles.primaryText}>Scan for devices</Text>
+          <Text style={styles.primaryText}>Scan for mouthguard</Text>
         )}
       </Pressable>
 
@@ -271,12 +273,12 @@ export default function OnboardingScreen() {
         ListEmptyComponent={
           <Text style={styles.empty}>
             {scanning
-              ? 'Looking for nearby Bluetooth devices…'
-              : 'No devices yet. Power the board, wait until it prints Advertising, then scan again.'}
+              ? 'Looking for Smart Mouthguard…'
+              : 'No mouthguard yet. Power the board, wait until it prints Advertising, then scan again.'}
           </Text>
         }
         renderItem={({ item }) => {
-          const label = item.name ?? item.localName ?? 'Unknown device';
+          const label = item.name ?? item.localName ?? MOUTHGUARD_NAME;
           return (
             <Pressable
               style={({ pressed }) => [styles.deviceRow, pressed && styles.deviceRowPressed]}

@@ -19,7 +19,7 @@ import { bleManager } from './bleManager';
 import { ensureBlePermissions } from './blePermissions';
 import { beginLiveSession, endLiveSession } from '../modes/storage';
 import { loadPairedDevice } from './deviceStorage';
-import type { MouthguardReading } from './protocol';
+import type { DeviceStatus, MouthguardReading } from './protocol';
 import { explainMouthguardError, startMouthguardStream, type MouthguardLink } from './stream';
 
 const PERSIST_MS = 2000;
@@ -31,9 +31,15 @@ export type LiveTelemetryState = {
   streamError: string | null;
   activeMinutes: number;
   headAccel: number | null;
+  rotationDps: number | null;
+  impactG: number | null;
   heartRate: number | null;
   spO2: number | null;
-  bodyTemp: number | null;
+  bodyTempC: number | null;
+  biteLeft: number | null;
+  biteRight: number | null;
+  batteryPercent: number | null;
+  deviceStatus: DeviceStatus | null;
   biteForce: number | null;
 };
 
@@ -44,22 +50,43 @@ export function useLiveTelemetry(): LiveTelemetryState {
   const [streamError, setStreamError] = useState<string | null>(null);
   const [activeMinutes, setActiveMinutes] = useState(0);
   const [headAccel, setHeadAccel] = useState<number | null>(null);
+  const [rotationDps, setRotationDps] = useState<number | null>(null);
+  const [impactG, setImpactG] = useState<number | null>(null);
   const [heartRate, setHeartRate] = useState<number | null>(null);
   const [spO2, setSpO2] = useState<number | null>(null);
-  const [bodyTemp, setBodyTemp] = useState<number | null>(null);
+  const [bodyTempC, setBodyTempC] = useState<number | null>(null);
+  const [biteLeft, setBiteLeft] = useState<number | null>(null);
+  const [biteRight, setBiteRight] = useState<number | null>(null);
+  const [batteryPercent, setBatteryPercent] = useState<number | null>(null);
+  const [deviceStatus, setDeviceStatus] = useState<DeviceStatus | null>(null);
   const [biteForce, setBiteForce] = useState<number | null>(null);
 
   const lastPushMs = useRef(0);
   const lastPersistMs = useRef(0);
   const deviceMeta = useRef({ deviceId: '', deviceName: 'Smart Mouthguard' });
+  const impactSamples = useRef<{ t: number; v: number }[]>([]);
 
   const applyReading = useCallback((reading: MouthguardReading) => {
     setActiveMinutes(reading.activeMinutes);
     if (reading.headAcceleration != null) setHeadAccel(reading.headAcceleration);
+    if (reading.rotationDps != null) setRotationDps(reading.rotationDps);
+    if (reading.highG != null) {
+      const now = Date.now();
+      impactSamples.current.push({ t: now, v: reading.highG });
+      const cutoff = now - 120000;
+      impactSamples.current = impactSamples.current.filter((sample) => sample.t >= cutoff);
+      let peak = 0;
+      for (const sample of impactSamples.current) peak = Math.max(peak, sample.v);
+      setImpactG(Math.round(peak));
+    }
     setHeartRate(reading.heartRate);
     setSpO2(reading.spO2);
-    if (reading.bodyTempF != null) setBodyTemp(reading.bodyTempF);
+    if (reading.bodyTempC != null) setBodyTempC(reading.bodyTempC);
+    if (reading.biteLeft != null) setBiteLeft(reading.biteLeft);
+    if (reading.biteRight != null) setBiteRight(reading.biteRight);
     if (reading.biteForce != null) setBiteForce(reading.biteForce);
+    if (reading.batteryPercent != null) setBatteryPercent(reading.batteryPercent);
+    if (reading.deviceStatus != null) setDeviceStatus(reading.deviceStatus);
   }, []);
 
   useFocusEffect(
@@ -73,10 +100,17 @@ export function useLiveTelemetry(): LiveTelemetryState {
         setStreamError(null);
         setActiveMinutes(0);
         setHeadAccel(null);
+        setRotationDps(null);
+        setImpactG(null);
         setHeartRate(null);
         setSpO2(null);
-        setBodyTemp(null);
+        setBodyTempC(null);
+        setBiteLeft(null);
+        setBiteRight(null);
+        setBatteryPercent(null);
+        setDeviceStatus(null);
         setBiteForce(null);
+        impactSamples.current = [];
 
         const paired = await loadPairedDevice();
         if (stopped) return;
@@ -205,9 +239,15 @@ export function useLiveTelemetry(): LiveTelemetryState {
         setStreamLive(false);
         setActiveMinutes(0);
         setHeadAccel(null);
+        setRotationDps(null);
+        setImpactG(null);
         setHeartRate(null);
         setSpO2(null);
-        setBodyTemp(null);
+        setBodyTempC(null);
+        setBiteLeft(null);
+        setBiteRight(null);
+        setBatteryPercent(null);
+        setDeviceStatus(null);
         setBiteForce(null);
         dropSub?.remove();
         void link?.stop();
@@ -223,9 +263,15 @@ export function useLiveTelemetry(): LiveTelemetryState {
     streamError,
     activeMinutes,
     headAccel,
+    rotationDps,
+    impactG,
     heartRate,
     spO2,
-    bodyTemp,
+    bodyTempC,
+    biteLeft,
+    biteRight,
+    batteryPercent,
+    deviceStatus,
     biteForce,
   };
 }
